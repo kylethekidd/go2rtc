@@ -475,22 +475,37 @@ func (a *API) StartExtendStreamTimer() {
 
 	go func() {
 		const retryDelay = 30 * time.Second
+		const maxConsecutiveFailures = 5
+		failures := 0
 		for {
 			select {
 			case <-timer.C:
 				// The OAuth token lives ~1 hour, sessions can live longer
 				if time.Now().After(a.ExpiresAt.Add(-30 * time.Second)) {
 					if err := a.refreshToken(); err != nil {
-						log.Printf("nest: token refresh failed for device=%s, will retry in %s: %v", a.StreamDeviceID, retryDelay, err)
+						failures++
+						if failures >= maxConsecutiveFailures {
+							log.Printf("nest: token refresh failed %d times for device=%s, giving up on this session (go2rtc's own reconnect will take over): %v", failures, a.StreamDeviceID, err)
+							return
+						}
+						log.Printf("nest: token refresh failed for device=%s (%d/%d), will retry in %s: %v", a.StreamDeviceID, failures, maxConsecutiveFailures, retryDelay, err)
 						timer.Reset(retryDelay)
 						continue
 					}
 				}
 				if err := a.ExtendStream(); err != nil {
-					log.Printf("nest: stream extend failed for device=%s, will retry in %s: %v", a.StreamDeviceID, retryDelay, err)
+					failures++
+					if failures >= maxConsecutiveFailures {
+						log.Printf("nest: stream extend failed %d times for device=%s, giving up on this session (go2rtc's own reconnect will take over): %v", failures, a.StreamDeviceID, err)
+						return
+					}
+					log.Printf("nest: stream extend failed for device=%s (%d/%d), will retry in %s: %v", a.StreamDeviceID, failures, maxConsecutiveFailures, retryDelay, err)
 					timer.Reset(retryDelay)
 					continue
 				}
+				// Success: reset failure counter and schedule the next extension
+				// near the new session expiry.
+				failures = 0
 				timer.Reset(time.Until(a.StreamExpiresAt) - time.Minute)
 			case <-stop:
 				return
