@@ -29,8 +29,59 @@ type API struct {
 
 	key string // credentials cache key, used to refresh the OAuth token
 
+	limiter *rateLimiter // shared per-credentials executeCommand pacer
+
 	extendTimer *time.Timer
 	extendStop  chan struct{}
+}
+
+// Google's SDM API allows only 10 devices.executeCommand QPM per project, per
+// user - and that budget is shared across EVERY camera on the same OAuth
+// credentials. Each GenerateWebRtcStream/ExtendWebRtcStream is one
+// executeCommand, so with several cameras a synchronized burst (cold start, or
+// several sessions expiring at once) can blow past 10 QPM. Google then returns
+// RESOURCE_EXHAUSTED, the call fails, and that camera's stream freezes / goes
+// black. This pacer spaces executeCommand calls for a given credentials set at
+// least executeCommandInterval apart, which guarantees at most ~9 such calls in
+// any rolling 60s window for the whole project, keeping us safely under 10 QPM.
+const executeCommandInterval = 7 * time.Second
+
+type rateLimiter struct {
+	mu   sync.Mutex
+	next time.Time // earliest wall-clock time the next call may be sent
+}
+
+// wait reserves the next available time slot and blocks until it arrives.
+// Concurrent callers each reserve a distinct, increasing slot, so a burst of N
+// callers is naturally spread out over N*executeCommandInterval. The sleep
+// happens outside the lock so callers don't serialize on the mutex itself.
+func (r *rateLimiter) wait() {
+	r.mu.Lock()
+	slot := r.next
+	now := time.Now()
+	if slot.Before(now) {
+		slot = now
+	}
+	r.next = slot.Add(executeCommandInterval)
+	r.mu.Unlock()
+
+	if d := time.Until(slot); d > 0 {
+		time.Sleep(d)
+	}
+}
+
+var limiters = map[string]*rateLimiter{}
+var limitersMu sync.Mutex
+
+func getLimiter(key string) *rateLimiter {
+	limitersMu.Lock()
+	defer limitersMu.Unlock()
+	if r := limiters[key]; r != nil {
+		return r
+	}
+	r := &rateLimiter{}
+	limiters[key] = r
+	return r
 }
 
 type Auth struct {
@@ -58,7 +109,7 @@ func NewAPI(clientID, clientSecret, refreshToken string) (*API, error) {
 	// multiple cameras sharing one instance overwrite each other's session
 	// and only the last one gets extended.
 	if api := cache[key]; api != nil && now.Before(api.ExpiresAt) {
-		return &API{Token: api.Token, ExpiresAt: api.ExpiresAt, key: key}, nil
+		return &API{Token: api.Token, ExpiresAt: api.ExpiresAt, key: key, limiter: getLimiter(key)}, nil
 	}
 
 	data := url.Values{
@@ -97,7 +148,7 @@ func NewAPI(clientID, clientSecret, refreshToken string) (*API, error) {
 
 	cache[key] = api
 
-	return &API{Token: api.Token, ExpiresAt: api.ExpiresAt, key: key}, nil
+	return &API{Token: api.Token, ExpiresAt: api.ExpiresAt, key: key, limiter: getLimiter(key)}, nil
 }
 
 func (a *API) GetDevices(projectID string) ([]DeviceInfo, error) {
@@ -185,6 +236,11 @@ func (a *API) ExchangeSDP(projectID, deviceID, offer string) (string, error) {
 		}
 
 		req.Header.Set("Authorization", "Bearer "+a.Token)
+
+		// Pace executeCommand calls to stay under Google's 10 QPM/project limit
+		if a.limiter != nil {
+			a.limiter.wait()
+		}
 
 		client := &http.Client{Timeout: 10 * time.Second}
 		res, err := client.Do(req)
@@ -291,6 +347,11 @@ func (a *API) ExtendStream() error {
 	}
 
 	req.Header.Set("Authorization", "Bearer "+a.Token)
+
+	// Pace executeCommand calls to stay under Google's 10 QPM/project limit
+	if a.limiter != nil {
+		a.limiter.wait()
+	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	res, err := client.Do(req)
@@ -461,6 +522,11 @@ type Device struct {
 	} `json:"parentRelations"`
 }
 
+// extendMargin is how far before a session's expiry the extend call is
+// scheduled. It must exceed the worst-case pacer queue delay so a burst of
+// simultaneous extends can't push any single call past its session expiry.
+const extendMargin = 90 * time.Second
+
 func (a *API) StartExtendStreamTimer() {
 	if a.extendTimer != nil {
 		return
@@ -468,7 +534,10 @@ func (a *API) StartExtendStreamTimer() {
 
 	// Google expires sessions after ~5 minutes; each successful extension
 	// returns a new expiresAt, so keep extending until the stream stops.
-	timer := time.NewTimer(time.Until(a.StreamExpiresAt) - time.Minute)
+	// The margin is 90s (not 60s) so that even when all cameras extend at once
+	// and the executeCommand pacer queues this call up to ~56s, it still lands
+	// before the session actually expires.
+	timer := time.NewTimer(time.Until(a.StreamExpiresAt) - extendMargin)
 	stop := make(chan struct{})
 	a.extendTimer = timer
 	a.extendStop = stop
@@ -506,7 +575,7 @@ func (a *API) StartExtendStreamTimer() {
 				// Success: reset failure counter and schedule the next extension
 				// near the new session expiry.
 				failures = 0
-				timer.Reset(time.Until(a.StreamExpiresAt) - time.Minute)
+				timer.Reset(time.Until(a.StreamExpiresAt) - extendMargin)
 			case <-stop:
 				return
 			}
