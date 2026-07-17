@@ -149,6 +149,11 @@ func rtcConn(nestAPI *API, rawURL, projectID, deviceID string) (*WebRTCClient, e
 			return nil, err
 		}
 
+		// When session keep-alive permanently fails, close the peer connection
+		// immediately so the producer worker reconnects right away, instead of
+		// leaving a zombie session until the media path times out on its own.
+		nestAPI.OnExtendGiveUp = func() { _ = conn.Close() }
+
 		return &WebRTCClient{conn: conn, api: nestAPI}, nil
 	}
 

@@ -5,12 +5,18 @@ import (
 	"strings"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
+	"github.com/AlexxIT/go2rtc/internal/app"
 	"github.com/AlexxIT/go2rtc/internal/streams"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/nest"
 )
 
 func Init() {
+	// Route pkg/nest events into go2rtc's real logger so they show up in the
+	// log buffer (/api/log) - previously they went to bare stderr and were
+	// invisible to anything watching go2rtc's own log output.
+	nest.Log = app.GetLogger("nest")
+
 	streams.HandleFunc("nest", func(source string) (core.Producer, error) {
 		return nest.Dial(source)
 	})

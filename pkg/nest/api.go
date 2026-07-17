@@ -4,13 +4,19 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rs/zerolog"
 )
+
+// Log is set by internal/nest.Init() to the app logger so nest events land in
+// go2rtc's log buffer (/api/log) instead of a bare stderr no one watches.
+// Defaults to a no-op logger so pkg/nest stays usable standalone.
+var Log = zerolog.Nop()
 
 type API struct {
 	Token     string
@@ -29,7 +35,14 @@ type API struct {
 
 	key string // credentials cache key, used to refresh the OAuth token
 
-	limiter *rateLimiter // shared per-credentials executeCommand pacer
+	limiter *rateLimiter // shared per-credentials executeCommand budget
+
+	// OnExtendGiveUp, if set, is called once when the extend-timer goroutine
+	// permanently gives up on this session (repeated failures, or extension
+	// proven ineffective). The client wires this to closing the producer
+	// connection so go2rtc's stream-level reconnect fires immediately instead
+	// of leaving a zombie session running until its media times out.
+	OnExtendGiveUp func()
 
 	extendTimer *time.Timer
 	extendStop  chan struct{}
@@ -38,35 +51,76 @@ type API struct {
 // Google's SDM API allows only 10 devices.executeCommand QPM per project, per
 // user - and that budget is shared across EVERY camera on the same OAuth
 // credentials. Each GenerateWebRtcStream/ExtendWebRtcStream is one
-// executeCommand, so with several cameras a synchronized burst (cold start, or
-// several sessions expiring at once) can blow past 10 QPM. Google then returns
-// RESOURCE_EXHAUSTED, the call fails, and that camera's stream freezes / goes
-// black. This pacer spaces executeCommand calls for a given credentials set at
-// least executeCommandInterval apart, which guarantees at most ~9 such calls in
-// any rolling 60s window for the whole project, keeping us safely under 10 QPM.
-const executeCommandInterval = 7 * time.Second
+// executeCommand.
+//
+// v4 used a fixed >=7s spacing between calls. That kept the sustained rate
+// safe but broke cold starts: a full-wall refresh fires 8-9 offers at once,
+// the queue stretched past the webrtc card's ~15s retry timeout, retries
+// re-queued behind their own abandoned predecessors (each still burning a
+// slot), and the tail cameras never converged ("Loading..." forever).
+//
+// v5 replaces it with a sliding-window token bucket:
+//   - bursts are allowed: up to rlMaxCalls in any rolling 60s window, granted
+//     immediately - a 9-camera cold start completes in seconds, not minutes;
+//   - background extends only get tokens while under rlExtendMax, always
+//     leaving headroom for interactive GenerateWebRtcStream calls;
+//   - a caller that would have to wait longer than its maxWait budget fails
+//     fast instead of queueing, so abandoned browser offers no longer occupy
+//     future capacity (the death-spiral fix).
+const (
+	rlWindow    = 60 * time.Second
+	rlMaxCalls  = 9 // hard cap per window (Google allows 10; keep 1 in reserve)
+	rlExtendMax = 7 // background extends leave 2 slots for interactive calls
+)
+
+var errRateSaturated = errors.New("nest: executeCommand budget saturated, try again shortly")
 
 type rateLimiter struct {
-	mu   sync.Mutex
-	next time.Time // earliest wall-clock time the next call may be sent
+	mu    sync.Mutex
+	calls []time.Time // executeCommand timestamps within the last rlWindow
 }
 
-// wait reserves the next available time slot and blocks until it arrives.
-// Concurrent callers each reserve a distinct, increasing slot, so a burst of N
-// callers is naturally spread out over N*executeCommandInterval. The sleep
-// happens outside the lock so callers don't serialize on the mutex itself.
-func (r *rateLimiter) wait() {
-	r.mu.Lock()
-	slot := r.next
-	now := time.Now()
-	if slot.Before(now) {
-		slot = now
+// acquire blocks until a token is available (at most maxWait), then records
+// the call. interactive callers may use the full budget; background callers
+// (session extends) are held to rlExtendMax so a burst of extends can never
+// starve a user-visible stream start. Returns errRateSaturated when the wait
+// would exceed maxWait - callers are expected to fail fast and let their own
+// retry logic (browser card retry, extend timer) come back later.
+func (r *rateLimiter) acquire(interactive bool, maxWait time.Duration) error {
+	limit := rlExtendMax
+	if interactive {
+		limit = rlMaxCalls
 	}
-	r.next = slot.Add(executeCommandInterval)
-	r.mu.Unlock()
+	deadline := time.Now().Add(maxWait)
 
-	if d := time.Until(slot); d > 0 {
-		time.Sleep(d)
+	for {
+		r.mu.Lock()
+		now := time.Now()
+		// Evict timestamps older than the window.
+		keep := r.calls[:0]
+		for _, t := range r.calls {
+			if now.Sub(t) < rlWindow {
+				keep = append(keep, t)
+			}
+		}
+		r.calls = keep
+
+		if len(r.calls) < limit {
+			r.calls = append(r.calls, now)
+			r.mu.Unlock()
+			return nil
+		}
+		// Wait until enough old calls age out that we drop below our limit.
+		wait := r.calls[len(r.calls)-limit].Add(rlWindow).Sub(now)
+		r.mu.Unlock()
+
+		if wait <= 0 {
+			continue // raced; re-check immediately
+		}
+		if now.Add(wait).After(deadline) {
+			return errRateSaturated
+		}
+		time.Sleep(wait)
 	}
 }
 
@@ -237,9 +291,13 @@ func (a *API) ExchangeSDP(projectID, deviceID, offer string) (string, error) {
 
 		req.Header.Set("Authorization", "Bearer "+a.Token)
 
-		// Pace executeCommand calls to stay under Google's 10 QPM/project limit
+		// Interactive path: may use the full budget, but fails fast if the
+		// budget is saturated - the browser card's own retry comes back to a
+		// shorter queue instead of stacking stale offers behind each other.
 		if a.limiter != nil {
-			a.limiter.wait()
+			if err := a.limiter.acquire(true, 15*time.Second); err != nil {
+				return "", err
+			}
 		}
 
 		client := &http.Client{Timeout: 10 * time.Second}
@@ -348,9 +406,13 @@ func (a *API) ExtendStream() error {
 
 	req.Header.Set("Authorization", "Bearer "+a.Token)
 
-	// Pace executeCommand calls to stay under Google's 10 QPM/project limit
+	// Background path: held to rlExtendMax so extends can never starve an
+	// interactive stream start. The extend timer fires 90s before expiry, so
+	// a 45s budget still leaves time for the capped retries afterwards.
 	if a.limiter != nil {
-		a.limiter.wait()
+		if err := a.limiter.acquire(false, 45*time.Second); err != nil {
+			return err
+		}
 	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
@@ -377,13 +439,29 @@ func (a *API) ExtendStream() error {
 		return err
 	}
 
+	prevExpiresAt := a.StreamExpiresAt
+
 	a.StreamSessionID = resv.Results.MediaSessionID
 	a.StreamExpiresAt = resv.Results.ExpiresAt
 	a.StreamExtensionToken = resv.Results.StreamExtensionToken
 	a.StreamToken = resv.Results.StreamToken
 
+	// Extend "succeeded" but the session expiry didn't move forward. Seen on
+	// battery-powered Nest cameras, where Google documents that WebRTC streams
+	// cannot be extended. Without this check the timer would re-arm on the
+	// unchanged (imminent) expiry and spin extends back-to-back until the
+	// session dies anyway.
+	if !resv.Results.ExpiresAt.After(prevExpiresAt) {
+		return errExtendNotEffective
+	}
+
 	return nil
 }
+
+// errExtendNotEffective means the ExtendStream call returned 200 but the
+// session expiry did not advance - extension is not actually supported for
+// this device (typical for battery-powered cameras). Not retryable.
+var errExtendNotEffective = errors.New("nest: extend accepted but session expiry did not advance (extension unsupported for this device?)")
 
 func (a *API) GenerateRtspStream(projectID, deviceID string) (string, error) {
 	var reqv struct {
@@ -405,6 +483,13 @@ func (a *API) GenerateRtspStream(projectID, deviceID string) (string, error) {
 	}
 
 	req.Header.Set("Authorization", "Bearer "+a.Token)
+
+	// Interactive path (stream start), same budget rules as ExchangeSDP.
+	if a.limiter != nil {
+		if err := a.limiter.acquire(true, 15*time.Second); err != nil {
+			return "", err
+		}
+	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	res, err := client.Do(req)
@@ -469,6 +554,13 @@ func (a *API) StopRTSPStream() error {
 	}
 
 	req.Header.Set("Authorization", "Bearer "+a.Token)
+
+	// Background cleanup call - lowest urgency, short budget.
+	if a.limiter != nil {
+		if err := a.limiter.acquire(false, 10*time.Second); err != nil {
+			return err
+		}
+	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	res, err := client.Do(req)
@@ -542,6 +634,13 @@ func (a *API) StartExtendStreamTimer() {
 	a.extendTimer = timer
 	a.extendStop = stop
 
+	giveUp := func(reason string, err error) {
+		Log.Warn().Err(err).Str("device", a.StreamDeviceID).Msgf("[nest] %s - closing session so reconnect can take over", reason)
+		if cb := a.OnExtendGiveUp; cb != nil {
+			cb()
+		}
+	}
+
 	go func() {
 		const retryDelay = 30 * time.Second
 		const maxConsecutiveFailures = 5
@@ -554,21 +653,29 @@ func (a *API) StartExtendStreamTimer() {
 					if err := a.refreshToken(); err != nil {
 						failures++
 						if failures >= maxConsecutiveFailures {
-							log.Printf("nest: token refresh failed %d times for device=%s, giving up on this session (go2rtc's own reconnect will take over): %v", failures, a.StreamDeviceID, err)
+							giveUp("token refresh failed repeatedly", err)
 							return
 						}
-						log.Printf("nest: token refresh failed for device=%s (%d/%d), will retry in %s: %v", a.StreamDeviceID, failures, maxConsecutiveFailures, retryDelay, err)
+						Log.Warn().Err(err).Str("device", a.StreamDeviceID).Msgf("[nest] token refresh failed (%d/%d), retry in %s", failures, maxConsecutiveFailures, retryDelay)
 						timer.Reset(retryDelay)
 						continue
 					}
 				}
 				if err := a.ExtendStream(); err != nil {
-					failures++
-					if failures >= maxConsecutiveFailures {
-						log.Printf("nest: stream extend failed %d times for device=%s, giving up on this session (go2rtc's own reconnect will take over): %v", failures, a.StreamDeviceID, err)
+					if errors.Is(err, errExtendNotEffective) {
+						// Extension is not supported for this device (battery
+						// camera). Not retryable - stop extending quietly and
+						// let the session run out its natural ~5min lifetime;
+						// the stream-level reconnect will start a fresh one.
+						Log.Info().Str("device", a.StreamDeviceID).Msg("[nest] session extension not supported for this device, will renegotiate at expiry")
 						return
 					}
-					log.Printf("nest: stream extend failed for device=%s (%d/%d), will retry in %s: %v", a.StreamDeviceID, failures, maxConsecutiveFailures, retryDelay, err)
+					failures++
+					if failures >= maxConsecutiveFailures {
+						giveUp("stream extend failed repeatedly", err)
+						return
+					}
+					Log.Warn().Err(err).Str("device", a.StreamDeviceID).Msgf("[nest] stream extend failed (%d/%d), retry in %s", failures, maxConsecutiveFailures, retryDelay)
 					timer.Reset(retryDelay)
 					continue
 				}
