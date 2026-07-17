@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -15,6 +16,73 @@ import (
 type WebRTCClient struct {
 	conn *webrtc.Conn
 	api  *API
+
+	healthStop chan struct{}
+	healthOnce sync.Once
+}
+
+// Producer-side video health watchdog. Field data (2026-07-17) showed two
+// stall modes no other layer can see or fix:
+//   - "audio-only zombie": the video track from Nest dies mid-session while
+//     audio keeps flowing, so total bytes_recv still grows, session extends
+//     keep succeeding, and the stream looks healthy to everything watching
+//     aggregate bytes (observed: 6 hours of 4.3KB/s audio-only on one camera,
+//     then again on living_room the next day);
+//   - full producer stall with the connection still nominally up.
+// The browser-side watchdog can't fix these (replacing the <video> element
+// reconnects to the SAME dead producer). This loop samples the VIDEO
+// receiver's byte counter; if it stops advancing for videoStallTimeout while
+// the connection is supposed to be live, we close the peer connection, which
+// makes go2rtc's stream-level reconnect establish a fresh Nest session.
+const (
+	videoHealthInterval = 15 * time.Second
+	videoStallTimeout   = 45 * time.Second
+)
+
+func (c *WebRTCClient) videoHealthLoop() {
+	var lastBytes int
+	var lastChange time.Time // zero until we've seen the first video byte
+
+	ticker := time.NewTicker(videoHealthInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-c.healthStop:
+			return
+		case <-ticker.C:
+			var videoBytes int
+			var haveVideo bool
+			for _, r := range c.conn.Receivers {
+				if r != nil && r.Codec != nil && r.Codec.IsVideo() {
+					videoBytes += r.Bytes
+					haveVideo = true
+				}
+			}
+			// No video receiver yet (no consumer attached) - nothing to judge.
+			if !haveVideo {
+				lastChange = time.Time{}
+				continue
+			}
+			now := time.Now()
+			if videoBytes != lastBytes {
+				lastBytes = videoBytes
+				lastChange = now
+				continue
+			}
+			if lastChange.IsZero() {
+				// Receiver exists but no bytes have ever arrived; start the
+				// stall clock from first observation.
+				lastChange = now
+				continue
+			}
+			if now.Sub(lastChange) >= videoStallTimeout {
+				Log.Warn().Str("device", c.api.StreamDeviceID).Msgf("[nest] video track stalled for %s (audio may still flow) - closing session to force reconnect", now.Sub(lastChange).Round(time.Second))
+				_ = c.conn.Close()
+				return
+			}
+		}
+	}
 }
 
 type RTSPClient struct {
@@ -84,11 +152,23 @@ func (c *WebRTCClient) AddTrack(media *core.Media, codec *core.Codec, track *cor
 
 func (c *WebRTCClient) Start() error {
 	c.api.StartExtendStreamTimer()
+	c.healthOnce.Do(func() {
+		c.healthStop = make(chan struct{})
+		go c.videoHealthLoop()
+	})
 	return c.conn.Start()
 }
 
 func (c *WebRTCClient) Stop() error {
 	c.api.StopExtendStreamTimer()
+	if c.healthStop != nil {
+		select {
+		case <-c.healthStop:
+			// already closed
+		default:
+			close(c.healthStop)
+		}
+	}
 	return c.conn.Stop()
 }
 
