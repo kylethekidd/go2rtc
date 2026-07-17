@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -67,7 +68,7 @@ func NewAPI(clientID, clientSecret, refreshToken string) (*API, error) {
 		"refresh_token": []string{refreshToken},
 	}
 
-	client := &http.Client{Timeout: time.Second * 5000}
+	client := &http.Client{Timeout: 10 * time.Second}
 	res, err := client.PostForm("https://www.googleapis.com/oauth2/v4/token", data)
 	if err != nil {
 		return nil, err
@@ -108,7 +109,7 @@ func (a *API) GetDevices(projectID string) ([]DeviceInfo, error) {
 
 	req.Header.Set("Authorization", "Bearer "+a.Token)
 
-	client := &http.Client{Timeout: time.Second * 5000}
+	client := &http.Client{Timeout: 10 * time.Second}
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -185,7 +186,7 @@ func (a *API) ExchangeSDP(projectID, deviceID, offer string) (string, error) {
 
 		req.Header.Set("Authorization", "Bearer "+a.Token)
 
-		client := &http.Client{Timeout: time.Second * 5000}
+		client := &http.Client{Timeout: 10 * time.Second}
 		res, err := client.Do(req)
 		if err != nil {
 			return "", err
@@ -291,7 +292,7 @@ func (a *API) ExtendStream() error {
 
 	req.Header.Set("Authorization", "Bearer "+a.Token)
 
-	client := &http.Client{Timeout: time.Second * 5000}
+	client := &http.Client{Timeout: 10 * time.Second}
 	res, err := client.Do(req)
 	if err != nil {
 		return err
@@ -344,7 +345,7 @@ func (a *API) GenerateRtspStream(projectID, deviceID string) (string, error) {
 
 	req.Header.Set("Authorization", "Bearer "+a.Token)
 
-	client := &http.Client{Timeout: time.Second * 5000}
+	client := &http.Client{Timeout: 10 * time.Second}
 	res, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -408,7 +409,7 @@ func (a *API) StopRTSPStream() error {
 
 	req.Header.Set("Authorization", "Bearer "+a.Token)
 
-	client := &http.Client{Timeout: time.Second * 5000}
+	client := &http.Client{Timeout: 10 * time.Second}
 	res, err := client.Do(req)
 	if err != nil {
 		return err
@@ -473,17 +474,22 @@ func (a *API) StartExtendStreamTimer() {
 	a.extendStop = stop
 
 	go func() {
+		const retryDelay = 30 * time.Second
 		for {
 			select {
 			case <-timer.C:
 				// The OAuth token lives ~1 hour, sessions can live longer
 				if time.Now().After(a.ExpiresAt.Add(-30 * time.Second)) {
 					if err := a.refreshToken(); err != nil {
-						return
+						log.Printf("nest: token refresh failed for device=%s, will retry in %s: %v", a.StreamDeviceID, retryDelay, err)
+						timer.Reset(retryDelay)
+						continue
 					}
 				}
 				if err := a.ExtendStream(); err != nil {
-					return
+					log.Printf("nest: stream extend failed for device=%s, will retry in %s: %v", a.StreamDeviceID, retryDelay, err)
+					timer.Reset(retryDelay)
+					continue
 				}
 				timer.Reset(time.Until(a.StreamExpiresAt) - time.Minute)
 			case <-stop:
