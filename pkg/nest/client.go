@@ -107,26 +107,17 @@ func Dial(rawURL string) (core.Producer, error) {
 		return nil, errors.New("nest: wrong query")
 	}
 
-	maxRetries := 3
-	retryDelay := time.Second * 30
-
-	var nestAPI *API
-	var lastErr error
-
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		nestAPI, err = NewAPI(cliendID, cliendSecret, refreshToken)
-		if err == nil {
-			break
-		}
-		lastErr = err
-		if attempt < maxRetries-1 {
-			time.Sleep(retryDelay)
-			retryDelay *= 2 // exponential backoff
-		}
-	}
-
-	if nestAPI == nil {
-		return nil, lastErr
+	// v7: single attempt, fail fast. This runs inside stream.AddConsumer —
+	// i.e. inside the viewer's own WebRTC offer request. The old 3-attempt
+	// loop with 30s/60s sleeps blocked that request for up to minutes,
+	// serialized every other layer's recovery, and fought the token bucket's
+	// own pacing. Retry belongs to the layers that already own it: the
+	// stream producer's reconnect ladder (1s..60s), the browser card's
+	// reconnect, and the dashboard watchdog.
+	nestAPI, err := NewAPI(cliendID, cliendSecret, refreshToken)
+	if err != nil {
+		Log.Warn().Err(err).Str("device", deviceID).Msg("[nest] auth failed on stream start")
+		return nil, err
 	}
 
 	protocols := strings.Split(query.Get("protocols"), ",")
@@ -177,67 +168,63 @@ func (c *WebRTCClient) MarshalJSON() ([]byte, error) {
 }
 
 func rtcConn(nestAPI *API, rawURL, projectID, deviceID string) (*WebRTCClient, error) {
-	maxRetries := 3
-	retryDelay := time.Second * 30
-	var lastErr error
-
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		rtcAPI, err := webrtc.NewAPI()
-		if err != nil {
-			return nil, err
-		}
-
-		conf := pion.Configuration{}
-		pc, err := rtcAPI.NewPeerConnection(conf)
-		if err != nil {
-			return nil, err
-		}
-
-		conn := webrtc.NewConn(pc)
-		conn.FormatName = "nest/webrtc"
-		conn.Mode = core.ModeActiveProducer
-		conn.Protocol = "http"
-		conn.URL = rawURL
-
-		// https://developers.google.com/nest/device-access/traits/device/camera-live-stream#generatewebrtcstream-request-fields
-		medias := []*core.Media{
-			{Kind: core.KindAudio, Direction: core.DirectionRecvonly},
-			{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
-			{Kind: "app"}, // important for Nest
-		}
-
-		// 3. Create offer with candidates
-		offer, err := conn.CreateCompleteOffer(medias)
-		if err != nil {
-			return nil, err
-		}
-
-		// 4. Exchange SDP via Hass
-		answer, err := nestAPI.ExchangeSDP(projectID, deviceID, offer)
-		if err != nil {
-			lastErr = err
-			if attempt < maxRetries-1 {
-				time.Sleep(retryDelay)
-				retryDelay *= 2
-				continue
-			}
-			return nil, err
-		}
-
-		// 5. Set answer with remote medias
-		if err = conn.SetAnswer(answer); err != nil {
-			return nil, err
-		}
-
-		// When session keep-alive permanently fails, close the peer connection
-		// immediately so the producer worker reconnects right away, instead of
-		// leaving a zombie session until the media path times out on its own.
-		nestAPI.OnExtendGiveUp = func() { _ = conn.Close() }
-
-		return &WebRTCClient{conn: conn, api: nestAPI}, nil
+	// v7: single attempt, fail fast, fail LOUD. See Dial() — the old retry
+	// loop slept 30s/60s inside the viewer's offer request. A failure here
+	// (budget saturated, Google 400, network) now surfaces immediately to
+	// the caller, gets a visible WARN in /api/log (previously these were
+	// Trace-level and invisible — every "silent" stream failure of the past
+	// two days), and the existing retry ladders take it from there.
+	rtcAPI, err := webrtc.NewAPI()
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, lastErr
+	conf := pion.Configuration{}
+	pc, err := rtcAPI.NewPeerConnection(conf)
+	if err != nil {
+		return nil, err
+	}
+
+	conn := webrtc.NewConn(pc)
+	conn.FormatName = "nest/webrtc"
+	conn.Mode = core.ModeActiveProducer
+	conn.Protocol = "http"
+	conn.URL = rawURL
+
+	// https://developers.google.com/nest/device-access/traits/device/camera-live-stream#generatewebrtcstream-request-fields
+	medias := []*core.Media{
+		{Kind: core.KindAudio, Direction: core.DirectionRecvonly},
+		{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
+		{Kind: "app"}, // important for Nest
+	}
+
+	// 3. Create offer with candidates
+	offer, err := conn.CreateCompleteOffer(medias)
+	if err != nil {
+		return nil, err
+	}
+
+	// 4. Exchange SDP via Hass
+	answer, err := nestAPI.ExchangeSDP(projectID, deviceID, offer)
+	if err != nil {
+		Log.Warn().Err(err).Str("device", deviceID).Msg("[nest] stream start failed (GenerateWebRtcStream)")
+		_ = pc.Close()
+		return nil, err
+	}
+
+	// 5. Set answer with remote medias
+	if err = conn.SetAnswer(answer); err != nil {
+		Log.Warn().Err(err).Str("device", deviceID).Msg("[nest] stream start failed (SetAnswer)")
+		_ = pc.Close()
+		return nil, err
+	}
+
+	// When session keep-alive permanently fails, close the peer connection
+	// immediately so the producer worker reconnects right away, instead of
+	// leaving a zombie session until the media path times out on its own.
+	nestAPI.OnExtendGiveUp = func() { _ = conn.Close() }
+
+	return &WebRTCClient{conn: conn, api: nestAPI}, nil
 }
 
 func rtspConn(nestAPI *API, rawURL, projectID, deviceID string) (*RTSPClient, error) {

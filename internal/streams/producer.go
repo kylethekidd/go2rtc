@@ -167,7 +167,10 @@ func (p *Producer) worker(conn core.Producer, workerID int) {
 			return
 		}
 
-		log.Warn().Err(err).Str("url", p.url).Caller().Send()
+		// log the URL without its query string - source URLs can embed live
+		// credentials (e.g. nest: OAuth client_secret/refresh_token), and this
+		// warn line lands in /api/log where dashboards and log shippers read it
+		log.Warn().Err(err).Str("url", sanitizeURL(p.url)).Caller().Send()
 	}
 
 	p.reconnect(workerID, 0)
@@ -240,6 +243,15 @@ func (p *Producer) reconnect(workerID, retry int) {
 	p.conn = conn
 
 	go p.worker(conn, workerID)
+}
+
+// sanitizeURL strips the query string from a source URL so credentials
+// embedded as query params never reach log output.
+func sanitizeURL(rawURL string) string {
+	if i := strings.IndexByte(rawURL, '?'); i >= 0 {
+		return rawURL[:i] + "?..."
+	}
+	return rawURL
 }
 
 func (p *Producer) stop() {
